@@ -1,0 +1,7 @@
+.env
+__pycache__/
+sessions/*
+outputs/*
+uploads/*
+debug_structure.txt
+lines_668_700.txt

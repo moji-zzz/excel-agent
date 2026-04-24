@@ -1,0 +1,10 @@
+{
+  "entries": [
+    {
+      "id": "d9295505",
+      "pattern": "groupby|汇总时用|直接遍历|不要用",
+      "content": "汇总时用 groupby，不要用 sum 直接遍历",
+      "created_at": "2026-04-20T11:34:32.598510"
+    }
+  ]
+}
