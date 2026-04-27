@@ -1396,9 +1396,14 @@ async function sendRequest() {
   const input = document.getElementById('user-input');
   const req = input.value.trim();
   if (!req || isLoading) return;
+
+  // 没有 session 时自动创建一个（支持"生成测试 Excel"等无文件请求）
   if (!sessionId) {
-    showToast('❌ 请先上传 Excel 文件', 'error');
-    return;
+    await ensureSession();
+    if (!sessionId) {
+      showToast('❌ 会话创建失败，请刷新页面重试', 'error');
+      return;
+    }
   }
 
   input.value = '';

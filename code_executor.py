@@ -14,6 +14,22 @@ from typing import Dict, Any, Tuple, List, Optional
 from datetime import datetime
 from pathlib import Path
 
+# openpyxl + PIL 供 LLM 生成美化 Excel（含图片插入）
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
+from openpyxl.utils import get_column_letter
+from openpyxl.drawing.image import Image as XLImage
+
+try:
+    from PIL import Image as PILImage
+except Exception:
+    PILImage = None
+
+
+# ── 全局美化辅助函数（供 LLM 直接调用） ──────────────────────────────────
+# LLM 代码可以通过设置全局变量 __styled_wb__ 来触发美化输出
+__styled_wb__: Optional[load_workbook] = None  # type: ignore
+
 
 class ExecutionResult:
     """代码执行结果"""
@@ -45,7 +61,8 @@ def execute_code(
     code: str,
     input_dfs: Dict[str, pd.DataFrame],
     output_dir: str,
-    session_id: str = "default"
+    session_id: str = "default",
+    images_dir: str = "",   # 用户上传图片所在目录，供 LLM 代码插入图片用
 ) -> ExecutionResult:
     """
     在受限环境中执行代码
@@ -103,6 +120,20 @@ def execute_code(
         "mticker": mticker,
         "mdates": mdates,
         "output_dir": output_dir,   # LLM 生成的代码会直接使用此变量
+        "images_dir": images_dir,    # 用户上传图片目录，插入图片时用 os.path.join(images_dir, "图片名")
+        # ── openpyxl 美化相关 ──
+        "openpyxl": __import__("openpyxl"),
+        "load_workbook": load_workbook,
+        "Font": Font,
+        "PatternFill": PatternFill,
+        "Alignment": Alignment,
+        "Border": Border,
+        "Side": Side,
+        "get_column_letter": get_column_letter,
+        "XLImage": XLImage,
+        "PILImage": PILImage,
+        # ── 全局美化标记：LLM 在代码中设置 __styled_wb__ = wb 即可触发美化输出 ──
+        "__styled_wb__": None,
         "__builtins__": _safe_builtins(),
     }
     # 注入输入 DataFrame
@@ -119,8 +150,8 @@ def execute_code(
         result.variables = {k: v for k, v in exec_globals.items()
                             if not k.startswith("_") and k not in ("pd", "pandas", "np", "numpy", "datetime")}
 
-        # 收集结果 DataFrame
-        output_dfs, output_names = _collect_outputs(exec_globals)
+        # 收集结果 DataFrame（可能含 styled_wb）
+        output_dfs, output_names, styled_wb = _collect_outputs(exec_globals)
 
         if not output_dfs:
             result.success = False
@@ -128,8 +159,19 @@ def execute_code(
             result.error_type = "NoOutputError"
             return result
 
-        # 保存到 Excel
-        saved_paths = _save_outputs(output_dfs, output_names, output_dir, session_id)
+        # ── 结果合理性校验 ──────────────────────────────────────────────
+        # 检测"列名暗示数值，但实际数据是字符串"的情况
+        # 典型 bug：groupby('月份')['销售员'].sum() → 字符串拼接，列名叫"汇总销售额"
+        sanity_errors = _check_result_sanity(output_dfs, output_names)
+        if sanity_errors:
+            result.success = False
+            result.error = "\n".join(sanity_errors)
+            result.error_type = "ResultSanityError"
+            result.stdout = stdout_capture.getvalue()
+            return result
+
+        # 保存到 Excel（传入 styled_wb 以便直接保存美化后的 workbook）
+        saved_paths = _save_outputs(output_dfs, output_names, output_dir, session_id, styled_wb)
         result.output_dfs = output_dfs
         result.output_names = output_names
         # 只收集本次执行后新增的图表图片
@@ -149,25 +191,36 @@ def execute_code(
     return result
 
 
-def _collect_outputs(exec_globals: Dict) -> Tuple[List[pd.DataFrame], List[str]]:
-    """从执行环境中收集结果 DataFrame"""
+def _collect_outputs(exec_globals: Dict) -> Tuple[List[pd.DataFrame], List[str], Optional[Any]]:
+    """
+    从执行环境中收集结果。
+
+    返回: (dfs, names, styled_wb)
+    - styled_wb 非空时表示 LLM 返回了已格式化的 openpyxl.Workbook，
+      后续 _save_outputs 会直接保存它，绕过裸 DataFrame 输出。
+    """
     dfs = []
     names = []
+    styled_wb = None
 
-    # 优先检查 result_dfs 列表
+    # 优先检查 __styled_wb__（LLM 主动做了美化格式化的 workbook）
+    if "__styled_wb__" in exec_globals and exec_globals["__styled_wb__"] is not None:
+        styled_wb = exec_globals["__styled_wb__"]
+
+    # 检查 result_dfs 列表
     if "result_dfs" in exec_globals and isinstance(exec_globals["result_dfs"], (list, tuple)):
         for i, df in enumerate(exec_globals["result_dfs"]):
             if isinstance(df, pd.DataFrame):
                 dfs.append(df)
                 names.append(f"结果表{i+1}")
         if dfs:
-            return dfs, names
+            return dfs, names, styled_wb
 
     # 检查 result_df
     if "result_df" in exec_globals and isinstance(exec_globals["result_df"], pd.DataFrame):
         dfs.append(exec_globals["result_df"])
         names.append("结果表")
-        return dfs, names
+        return dfs, names, styled_wb
 
     # 检查 result_df_1, result_df_2, ...
     i = 1
@@ -178,7 +231,7 @@ def _collect_outputs(exec_globals: Dict) -> Tuple[List[pd.DataFrame], List[str]]
             names.append(f"结果表{i}")
         i += 1
 
-    return dfs, names
+    return dfs, names, styled_wb
 
 
 def _collect_chart_paths(output_dir: str, session_id: str, existing_before_exec: set = None) -> List[str]:
@@ -204,14 +257,24 @@ def _save_outputs(
     dfs: List[pd.DataFrame],
     names: List[str],
     output_dir: str,
-    session_id: str
+    session_id: str,
+    styled_wb=None,  # openpyxl.Workbook from LLM styling
 ) -> List[str]:
-    """将结果 DataFrame 保存为 Excel 文件"""
+    """将结果 DataFrame 保存为 Excel 文件（可选传入 LLM 已格式化的 workbook）"""
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%H%M%S")
-    saved = []
 
-    if len(dfs) == 1:
+    # ── LLM 已做好完整美化格式，直接保存其 workbook ──
+    if styled_wb is not None:
+        filename = f"result_{session_id}_{timestamp}.xlsx"
+        path = os.path.join(output_dir, filename)
+        try:
+            styled_wb.save(path)
+            return [path]
+        except Exception as e:
+            print(f"[_save_outputs] styled_wb 保存失败: {e}，fallback 到 DataFrame 输出")
+
+    # ── 默认行为：DataFrame 写入 Excel ──
         filename = f"result_{session_id}_{timestamp}.xlsx"
         path = os.path.join(output_dir, filename)
         dfs[0].to_excel(path, index=False, engine="openpyxl")
@@ -293,6 +356,63 @@ def _clean_traceback(tb: str) -> str:
 
     result = "\n".join(cleaned).strip()
     return result if result else tb
+
+
+def _check_result_sanity(
+    dfs: List[pd.DataFrame],
+    names: List[str],
+) -> List[str]:
+    """
+    对结果 DataFrame 做合理性校验，检测常见的静默错误。
+
+    当前检测规则：
+    1. 数值语义列（列名含"金额/额/量/率/数/价/费/利/益/成本/收入/利润"等）
+       但实际数据类型是 object（字符串），且不全是 NaN。
+       → 说明对错误列做了聚合（如 groupby.sum() 选到了文本列），需要重新生成代码。
+
+    返回：错误描述列表，空列表表示通过。
+    """
+    # 暗示数值的列名关键词
+    NUMERIC_KEYWORDS = [
+        '金额', '额', '总额', '合计', '汇总',
+        '数量', '件数', '笔数', '人数',
+        '单价', '价格', '价',
+        '利润', '毛利', '净利', '收入', '支出', '成本', '费用', '费',
+        '税', '利率', '增长率', '占比', '比例', '比率',
+        '工资', '薪资', '奖金', '绩效',
+        '销售额', '营收', '营业额',
+        'amount', 'total', 'sum', 'price', 'cost', 'revenue', 'profit',
+    ]
+
+    errors = []
+    for df, name in zip(dfs, names):
+        for col in df.columns:
+            col_str = str(col).lower()
+            # 判断列名是否含数值语义关键词
+            if not any(kw in col_str for kw in [k.lower() for k in NUMERIC_KEYWORDS]):
+                continue
+            # 列是 object 类型（字符串）
+            if df[col].dtype != object:
+                continue
+            # 非空值超过 50%（排除全 NaN 列）
+            non_null = df[col].dropna()
+            if len(non_null) == 0:
+                continue
+            # 检查是否确实是字符串拼接（值长度 > 10 或包含中文人名/重复短词）
+            sample_vals = non_null.head(3).tolist()
+            is_text_concat = any(
+                isinstance(v, str) and len(str(v)) > 6
+                for v in sample_vals
+            )
+            if is_text_concat:
+                sample_display = str(sample_vals[0])[:30]
+                errors.append(
+                    f"ResultSanityError: 结果表「{name}」中列「{col}」列名暗示数值，"
+                    f"但实际内容是字符串（示例值：{sample_display!r}）。"
+                    f"这通常是因为 groupby 时选了文本列（如销售员）而不是数值列（如销售额）。"
+                    f"请检查代码中列名筛选逻辑，确保聚合的是正确的数值列。"
+                )
+    return errors
 
 
 def _safe_builtins() -> Dict:

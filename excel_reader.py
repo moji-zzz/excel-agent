@@ -8,7 +8,18 @@ import json
 import pandas as pd
 import numpy as np
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
+
+# ── 引擎选择 ──────────────────────────────────────────────────────────────
+# calamine（Rust 实现）比 openpyxl 快 5-10 倍，优先使用
+try:
+    import python_calamine  # noqa: F401
+    _FAST_ENGINE = "calamine"
+except ImportError:
+    _FAST_ENGINE = "openpyxl"
+
+# 全量读取（load_dataframes）时也用快速引擎
+_LOAD_ENGINE = _FAST_ENGINE
 
 
 def _safe_value(v):
@@ -30,9 +41,22 @@ def _safe_value(v):
     return v
 
 
-def analyze_excel(file_path: str, sample_rows: int = 5) -> Dict[str, Any]:
+# 分析阶段只读前多少行来统计列信息（够 LLM 理解即可，不需要全量）
+_ANALYZE_ROWS = 2000
+
+
+def analyze_excel(
+    file_path: str,
+    sample_rows: int = 5,
+    preloaded_dfs: Dict[str, pd.DataFrame] = None,
+) -> Dict[str, Any]:
     """
-    解析 Excel 文件，返回完整的结构描述信息
+    解析 Excel 文件，返回完整的结构描述信息。
+
+    优化点：
+    - 用 calamine 引擎（比 openpyxl 快 5-10x）
+    - 分析时只读前 _ANALYZE_ROWS 行，但 row_count 单独获取真实行数
+    - 支持传入已加载的 preloaded_dfs（由 upload 路由复用），避免重复读文件
 
     Returns:
         {
@@ -55,11 +79,45 @@ def analyze_excel(file_path: str, sample_rows: int = 5) -> Dict[str, Any]:
         "sheets": {}
     }
 
-    xl = pd.ExcelFile(file_path)
+    # 用 calamine 快速获取 sheet 列表（不解析数据）
+    try:
+        xl = pd.ExcelFile(file_path, engine=_FAST_ENGINE)
+    except Exception:
+        xl = pd.ExcelFile(file_path)  # fallback
+
     for sheet_name in xl.sheet_names:
         try:
-            df = xl.parse(sheet_name)
-            sheet_info = _analyze_dataframe(df, sheet_name, sample_rows)
+            # 优先复用已加载的完整 df（来自 upload 路由）
+            if preloaded_dfs is not None:
+                var_name = Path(file_path).stem.replace(" ", "_").replace("-", "_")
+                key_single = f"df_{var_name}"
+                key_multi = f"df_{var_name}__{sheet_name.replace(' ', '_')}"
+                full_df = preloaded_dfs.get(key_multi) or preloaded_dfs.get(key_single)
+            else:
+                full_df = None
+
+            if full_df is not None:
+                real_row_count = len(full_df)
+                # 分析用截断版（避免百万行时统计慢）
+                analysis_df = full_df.iloc[:_ANALYZE_ROWS]
+            else:
+                # 没有预加载：先快速读前 N 行做分析
+                try:
+                    analysis_df = xl.parse(sheet_name, nrows=_ANALYZE_ROWS)
+                except TypeError:
+                    # 某些引擎不支持 nrows，fallback 全量读
+                    analysis_df = xl.parse(sheet_name)
+
+                # 真实行数：用 calamine 快速全量读取（只要行数，不做统计）
+                try:
+                    full_df_tmp = xl.parse(sheet_name)
+                    real_row_count = len(full_df_tmp)
+                    del full_df_tmp
+                except Exception:
+                    real_row_count = len(analysis_df)  # 估计值
+
+            sheet_info = _analyze_dataframe(analysis_df, sheet_name, sample_rows)
+            sheet_info["row_count"] = real_row_count  # 覆盖为真实行数
             result["sheets"][sheet_name] = sheet_info
         except Exception as e:
             result["sheets"][sheet_name] = {"error": str(e)}
@@ -68,11 +126,12 @@ def analyze_excel(file_path: str, sample_rows: int = 5) -> Dict[str, Any]:
 
 
 def _analyze_dataframe(df: pd.DataFrame, sheet_name: str, sample_rows: int) -> Dict[str, Any]:
-    """分析单个 DataFrame，返回结构描述"""
+    """分析单个 DataFrame，返回结构描述（基于截断数据，足够快）"""
     columns_info = []
     for col in df.columns:
         col_series = df[col]
         dtype_name = str(col_series.dtype)
+        # null_count 只在分析集上统计（大文件只看前 _ANALYZE_ROWS 行的情况）
         null_count = int(col_series.isna().sum())
 
         # 样本值（去 NaN，最多取 5 个）
@@ -103,7 +162,7 @@ def _analyze_dataframe(df: pd.DataFrame, sheet_name: str, sample_rows: int) -> D
         sample_data.append([_safe_value(v) for v in row.tolist()])
 
     return {
-        "row_count": len(df),
+        "row_count": len(df),   # 调用方会覆盖为真实行数
         "col_count": len(df.columns),
         "columns": columns_info,
         "sample_data": sample_data,
@@ -184,11 +243,21 @@ def build_schema_prompt(files_info: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def load_dataframes(files_info: List[Dict[str, Any]]) -> Dict[str, pd.DataFrame]:
+def load_dataframes(
+    files_info: List[Dict[str, Any]],
+    preloaded: Dict[str, pd.DataFrame] = None,
+) -> Dict[str, pd.DataFrame]:
     """
-    按照 build_schema_prompt 中的命名规则，加载所有 DataFrame
-    返回 {变量名: DataFrame} 字典，供代码执行时注入
-    支持完整 files_info（含 "sheets"）和从 index.json 恢复的摘要格式（含 "sheets_summary"）
+    按照 build_schema_prompt 中的命名规则，加载所有 DataFrame。
+    返回 {变量名: DataFrame} 字典，供代码执行时注入。
+
+    优化：
+    - 使用 calamine 引擎（比 openpyxl 快 5-10x）
+    - 支持 preloaded 参数：上传时已读过的 df 直接复用，不重复读文件
+
+    兼容两种格式：
+    - 完整的 "sheets"（首次上传）
+    - 从 index.json 恢复的 "sheets_summary"（服务重启后）
     """
     dfs = {}
     for fi in files_info:
@@ -199,11 +268,31 @@ def load_dataframes(files_info: List[Dict[str, Any]]) -> Dict[str, pd.DataFrame]
         # 兼容两种格式：完整的 "sheets" 或从磁盘恢复的 "sheets_summary"
         sheets_meta = fi.get("sheets") or fi.get("sheets_summary") or {}
         sheet_count = len(sheets_meta)
+
+        # ── 优先从 preloaded 复用，避免重复读文件 ──
+        if preloaded:
+            found_any = False
+            for sheet_name in (sheets_meta.keys() or [""]):
+                if sheet_count > 1:
+                    key = f"df_{var_name}__{sheet_name.replace(' ', '_')}"
+                else:
+                    key = f"df_{var_name}"
+                if key in preloaded:
+                    dfs[key] = preloaded[key]
+                    found_any = True
+            if found_any:
+                continue
+
+        # ── 用快速引擎从磁盘读取 ──
         try:
-            xl = pd.ExcelFile(file_path)
+            try:
+                xl = pd.ExcelFile(file_path, engine=_LOAD_ENGINE)
+            except Exception:
+                xl = pd.ExcelFile(file_path)  # fallback to default
         except Exception as e:
             print(f"[load_dataframes] 无法打开文件 {file_path}: {e}")
             continue
+
         for sheet_name in xl.sheet_names:
             try:
                 df = xl.parse(sheet_name)

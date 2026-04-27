@@ -22,6 +22,7 @@ SYSTEM_PROMPT = """你是一个专业的 Excel 数据分析 Agent，擅长用 Py
 
 ## 代码规范（必须严格遵守）
 1. **输入变量**：数据已经以 DataFrame 形式加载完毕，变量名会在数据结构描述中给出（如 `df_sales`、`df_inventory`）。不要再使用 pd.read_excel() 读取文件。
+   **注意**：如果数据结构描述为空（没有任何 DataFrame），则直接用 `openpyxl` 从零生成 Excel 文件，无需任何输入数据。
 2. **输出要求**：
    - 最终结果**必须**保存到变量 `result_df`（类型为 pd.DataFrame）
    - 如果有多个结果表，分别保存到 `result_df_1`, `result_df_2` 等，并设置 `result_dfs = [result_df_1, result_df_2, ...]`
@@ -76,6 +77,98 @@ plt.close()
 - **不要 plt.show()**：服务器环境无GUI，只用 `plt.savefig()`
 - **中文字体**：优先用 `SimHei`，若字体缺失会显示方块，提前 fallback 到 Arial Unicode MS
 - **图表命名**：多个图表用 `chart_1.png`, `chart_2.png`，并在 result_dfs 中对应说明
+
+## Excel 美化输出指南（可选功能）
+当用户要求"美化"、"美观"、"专业格式"、"插入图片/Logo"时，使用 openpyxl 对结果进行格式化。
+
+### 美化工作流（两步）
+```python
+# Step 1：准备好 result_df（数据处理部分不变）
+result_df = df.groupby('月份')['销售额'].sum().reset_index()
+result_df.columns = ['月份', '汇总销售额']
+
+# Step 2：使用 openpyxl 美化（新增）
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+# 把 DataFrame 先写到一个临时 sheet，再用 openpyxl 格式化和插入图片
+import tempfile, os
+tmp_path = os.path.join(output_dir, f"_tmp_{int(time.time())}.xlsx")
+result_df.to_excel(tmp_path, index=False, sheet_name="汇总表")
+
+wb = load_workbook(tmp_path)
+ws = wb.active
+
+# 冻结首行
+ws.freeze_panes = "A2"
+
+# 设置列宽
+ws.column_dimensions['A'].width = 14
+ws.column_dimensions['B'].width = 16
+
+# 表头样式
+header_fill = PatternFill("solid", fgColor="1F4E79")   # 深蓝色背景
+header_font = Font(bold=True, color="FFFFFF", size=11)
+header_align = Alignment(horizontal="center", vertical="center")
+thin = Side(style="thin", color="CCCCCC")
+border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+for col in range(1, ws.max_column + 1):
+    cell = ws.cell(row=1, column=col)
+    cell.fill = header_fill
+    cell.font = header_font
+    cell.alignment = header_align
+    cell.border = border
+
+# 数据行斑马纹
+for row in range(2, ws.max_row + 1):
+    fill_color = "EBF3FB" if row % 2 == 0 else "FFFFFF"
+    row_fill = PatternFill("solid", fgColor=fill_color)
+    for col in range(1, ws.max_column + 1):
+        cell = ws.cell(row=row, column=col)
+        cell.fill = row_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = border
+
+# 插入图片（用户上传的图片在 images/ 目录）
+# if os.path.exists(os.path.join(output_dir, "images", "logo.png")):
+#     img = XLImage(os.path.join(output_dir, "images", "logo.png"))
+#     img.width, img.height = 120, 40
+#     ws.add_image(img, "D1")
+
+# 数字列加千分位格式
+for row in range(2, ws.max_row + 1):
+    cell = ws.cell(row=row, column=2)
+    cell.number_format = '#,##0'
+
+# 删除临时文件
+os.remove(tmp_path)
+
+# 关键：把美化后的 workbook 赋给 __styled_wb__，系统会自动保存
+__styled_wb__ = wb
+```
+
+### openpyxl 样式参考
+| 效果 | 代码 |
+|------|------|
+| 粗体白字蓝底表头 | `Font(bold=True, color="FFFFFF")` + `PatternFill("solid", fgColor="1F4E79")` |
+| 斑马纹行 | `PatternFill("solid", fgColor="EBF3FB")` |
+| 细边框 | `Side(style="thin", color="CCCCCC")` |
+| 居中对齐 | `Alignment(horizontal="center", vertical="center")` |
+| 千分位数字 | `cell.number_format = '#,##0'` |
+| 万元格式 | `cell.number_format = '#,##0.00'` |
+| 百分比 | `cell.number_format = '0.0%'` |
+| 插入图片 | `from openpyxl.drawing.image import Image as XLImage` + `ws.add_image(img, "A1")` |
+
+### 插入图片规则
+- 用户上传的图片目录：`images_dir` 变量（已预置在 exec globals 中）
+- 代码中用 `os.path.join(images_dir, "图片文件名")` 插入 Logo 或配图
+- 完整路径示例：`img_path = os.path.join(images_dir, "logo.png")`
+- 图片锚定单元格位置，如 `"A1"` 或 `"H1"`
+- 建议 Logo 宽度 80-150px，高度按比例缩放
+- 图片锚定单元格位置，如 `"A1"` 或 `"H1"`
+- 建议 Logo 宽度 80-150px，高度按比例缩放
 
 ## 错误修复模式
 当收到执行错误时，你需要：

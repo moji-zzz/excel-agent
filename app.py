@@ -177,7 +177,7 @@ def _reload_dfs_from_disk(session: Dict) -> None:
             continue
         ext = file_path.suffix.lower()
         if ext == ".csv":
-            df = pd.read_csv(str(file_path))
+            df = pd.read_csv(str(file_path), low_memory=False)
             key = f"df_{file_path.stem.replace(' ', '_').replace('-', '_')}"
             session["input_dfs"][key] = df
         else:
@@ -418,7 +418,8 @@ def upload_files():
         try:
             if ext == ".csv":
                 import pandas as pd
-                df = pd.read_csv(str(save_path))
+                # CSV：指定低内存模式，加快大文件读取
+                df = pd.read_csv(str(save_path), low_memory=False)
                 # 将 CSV 包装成 Excel-like 结构
                 from excel_reader import _analyze_dataframe
                 sheet_info = _analyze_dataframe(df, "Sheet1", 5)
@@ -429,8 +430,14 @@ def upload_files():
                 }
                 s["input_dfs"][f"df_{Path(file.filename).stem.replace(' ', '_').replace('-', '_')}"] = df
             else:
-                fi = analyze_excel(str(save_path))
-                new_dfs = load_dataframes([fi])
+                # Excel：先用快速引擎全量加载 DataFrame（只读一次磁盘）
+                new_dfs = load_dataframes([{
+                    "file_path": str(save_path),
+                    "file_name": file.filename,
+                    "sheets_summary": {},   # 空摘要，触发从文件读取所有 sheet
+                }])
+                # 把已加载的 df 传给 analyze_excel，复用数据，不再重复读文件
+                fi = analyze_excel(str(save_path), preloaded_dfs=new_dfs)
                 s["input_dfs"].update(new_dfs)
 
             s["files_info"].append(fi)
@@ -454,6 +461,54 @@ def upload_files():
     })
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 图片上传（供 LLM 生成美化报表时引用）
+# 图片保存在 uploads/images/{session_id}/ 下，LLM 代码通过 output_dir/images/ 访问
+# ─────────────────────────────────────────────────────────────────────────────
+@app.route("/api/upload/image", methods=["POST"])
+def upload_image():
+    if "file" not in request.files and "image" not in request.files:
+        return jsonify({"success": False, "error": "未找到文件字段"}), 400
+
+    file = request.files.get("file") or request.files.get("image")
+    if not file or file.filename == "":
+        return jsonify({"success": False, "error": "未选择文件"}), 400
+
+    session_id = request.form.get("session_id", "").strip()
+    if not session_id:
+        return jsonify({"success": False, "error": "缺少 session_id"}), 400
+
+    # 校验会话存在
+    if session_id not in sessions:
+        return jsonify({"success": False, "error": "会话不存在"}), 404
+
+    # 创建图片目录
+    img_dir = os.path.join(UPLOAD_DIR, "images", session_id)
+    os.makedirs(img_dir, exist_ok=True)
+
+    # 保存图片（防覆盖：加时间戳前缀）
+    filename = f"{int(datetime.now().timestamp() * 1000)}_{file.filename}"
+    filepath = os.path.join(img_dir, filename)
+    file.save(filepath)
+
+    return jsonify({
+        "success": True,
+        "filename": filename,
+        "url": f"/api/image/{session_id}/{filename}",
+    })
+
+
+@app.route("/api/image/<session_id>/<filename>")
+def serve_image(session_id, filename):
+    """提供已上传图片的访问"""
+    img_dir = os.path.join(UPLOAD_DIR, "images", session_id)
+    filepath = os.path.join(img_dir, filename)
+    if not os.path.exists(filepath):
+        return "Not found", 404
+    return send_file(filepath)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     """
@@ -523,9 +578,8 @@ def analyze():
         })
 
     # ── 正常数据分析流程 ──
-    if not s["files_info"]:
-        return jsonify({"error": "请先上传 Excel 文件"}), 400
-
+    # 无文件时也允许请求（如"生成测试Excel"），此时传给 LLM 的 schema 为空
+    # LLM 会用 openpyxl 直接生成文件，不依赖任何 DataFrame
     if not user_request:
         return jsonify({"error": "请输入数据处理需求"}), 400
 
@@ -562,7 +616,8 @@ def analyze():
             code=current_code,
             input_dfs=s["input_dfs"].copy(),
             output_dir=str(OUTPUT_DIR),
-            session_id=s["id"]
+            session_id=s["id"],
+            images_dir=str(UPLOAD_DIR / "images" / s["id"]),
         )
 
         attempts.append({
